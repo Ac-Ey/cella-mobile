@@ -1,0 +1,574 @@
+import 'package:flutter/material.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import '../main_navigation_screen.dart';
+import '../services/auth_deep_link.dart';
+import '../services/profile_service.dart';
+import '../theme.dart';
+import 'login_screen.dart';
+import 'onboarding_welcome_screen.dart';
+
+/// Student registration screen. Creates a Supabase Auth user, then writes
+/// the student's profile row (full name, student ID, role) linked to that
+/// new user's id.
+class SignupScreen extends StatefulWidget {
+  const SignupScreen({super.key, this.role = 'student'});
+
+  /// Account role chosen before this form, `student` or `staff`.
+  final String role;
+
+  @override
+  State<SignupScreen> createState() => _SignupScreenState();
+}
+
+class _SignupScreenState extends State<SignupScreen> {
+  final TextEditingController _fullNameController = TextEditingController();
+  final TextEditingController _studentIdController = TextEditingController();
+  final TextEditingController _phoneController = TextEditingController();
+  final TextEditingController _emailController = TextEditingController();
+  final TextEditingController _passwordController = TextEditingController();
+  final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
+  bool _obscurePassword = true;
+  bool _isLoading = false;
+
+  @override
+  void dispose() {
+    _fullNameController.dispose();
+    _studentIdController.dispose();
+    _phoneController.dispose();
+    _emailController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _register() async {
+    if (_isLoading) return;
+
+    final fullName = _fullNameController.text.trim();
+    final studentId = _studentIdController.text.trim();
+    final phone = _phoneController.text.trim();
+    final email = _emailController.text.trim();
+    final password = _passwordController.text;
+
+    if (!_formKey.currentState!.validate()) return;
+
+    if (fullName.isEmpty ||
+        studentId.isEmpty ||
+        phone.isEmpty ||
+        email.isEmpty ||
+        password.isEmpty) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          const SnackBar(content: Text('Please fill in every field.')),
+        );
+      return;
+    }
+
+    setState(() => _isLoading = true);
+
+    try {
+      final AuthResponse res = await Supabase.instance.client.auth.signUp(
+        email: email,
+        password: password,
+        emailRedirectTo: kAuthRedirectUrl,
+        data: {
+          'full_name': fullName,
+          'student_id': studentId,
+          'phone_number': phone,
+          'role': widget.role,
+        },
+      );
+
+      if (res.user != null) {
+        try {
+          await Supabase.instance.client.from('profiles').insert({
+            'id': res.user!.id,
+            'full_name': fullName,
+            'student_id': studentId,
+            'phone_number': phone,
+            'role': widget.role,
+          });
+        } catch (e) {
+          if (res.session != null) {
+            if (!mounted) return;
+            setState(() => _isLoading = false);
+            final isDuplicateStudentId =
+                e is PostgrestException && e.code == '23505';
+            ScaffoldMessenger.of(context)
+              ..clearSnackBars()
+              ..showSnackBar(
+                SnackBar(
+                  backgroundColor: isDuplicateStudentId ? Colors.red : null,
+                  content: Text(
+                    isDuplicateStudentId
+                        ? 'This Student ID is already registered to another account.'
+                        : 'Failed to save profile.',
+                  ),
+                ),
+              );
+            return;
+          }
+        }
+      }
+
+      if (res.session == null) {
+        if (!mounted) return;
+        setState(() => _isLoading = false);
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (dialogContext) {
+            return AlertDialog(
+              title: const Text('Check Your Email'),
+              content: Text(
+                'We sent a confirmation link to $email. Open it on this phone and Cella will verify your account.',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    _fullNameController.clear();
+                    _studentIdController.clear();
+                    _phoneController.clear();
+                    _emailController.clear();
+                    _passwordController.clear();
+                    Navigator.of(dialogContext).pop();
+                    if (!context.mounted) return;
+                    if (Navigator.of(context).canPop()) {
+                      Navigator.of(context).pop();
+                    } else {
+                      Navigator.of(context).pushReplacement(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const LoginScreen(),
+                        ),
+                      );
+                    }
+                  },
+                  child: const Text('OK'),
+                ),
+              ],
+            );
+          },
+        );
+        return;
+      }
+
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          const SnackBar(content: Text('Account created successfully!')),
+        );
+
+      final hasSeenOnboarding = await currentUserHasSeenOnboarding();
+      if (!mounted) return;
+
+      Navigator.of(context).pushAndRemoveUntil(
+        MaterialPageRoute<void>(
+          builder: (context) => hasSeenOnboarding
+              ? const MainNavigationScreen()
+              : const OnboardingWelcomeScreen(),
+        ),
+        (Route<dynamic> route) => false,
+      );
+    } on AuthException catch (e) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(e.message)));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text('Failed: $e')));
+    }
+  }
+
+  String? _validateCampusEmail(String? value) {
+    final email = value?.trim().toLowerCase() ?? '';
+    final isStaff = widget.role == 'staff';
+    final domain = isStaff ? '@uitm.edu.my' : '@student.uitm.edu.my';
+    if (email.isEmpty || !email.endsWith(domain)) {
+      return isStaff
+          ? 'Enter a staff email ending with @uitm.edu.my.'
+          : 'Enter a student email ending with @student.uitm.edu.my.';
+    }
+    return null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isStaff = widget.role == 'staff';
+    return Scaffold(
+      body: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _SignupHeader(
+              title: isStaff
+                  ? 'Create Staff Account'
+                  : 'Create Student Account',
+              onBack: () => Navigator.of(context).pop(),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 28, 20, 24),
+              child: Form(
+                key: _formKey,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const _FieldLabel('Full Name'),
+                    const SizedBox(height: 8),
+                    _FieldShell(
+                      child: TextField(
+                        controller: _fullNameController,
+                        textCapitalization: TextCapitalization.words,
+                        style: const TextStyle(fontSize: 14.5),
+                        decoration: InputDecoration(
+                          hintText: 'e.g., Marco Polo',
+                          hintStyle: TextStyle(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurfaceVariant,
+                            fontSize: 14,
+                          ),
+                          border: InputBorder.none,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 14,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    _FieldLabel(isStaff ? 'UiTM Staff ID' : 'UiTM Student ID'),
+                    const SizedBox(height: 8),
+                    _FieldShell(
+                      child: TextField(
+                        controller: _studentIdController,
+                        keyboardType: isStaff
+                            ? TextInputType.text
+                            : TextInputType.number,
+                        style: const TextStyle(fontSize: 14.5),
+                        decoration: InputDecoration(
+                          hintText: isStaff
+                              ? 'e.g., 123456'
+                              : 'e.g., 2026123456',
+                          hintStyle: TextStyle(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurfaceVariant,
+                            fontSize: 14,
+                          ),
+                          border: InputBorder.none,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 14,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    const _FieldLabel('Phone Number'),
+                    const SizedBox(height: 8),
+                    _FieldShell(
+                      child: TextFormField(
+                        controller: _phoneController,
+                        keyboardType: TextInputType.phone,
+                        style: const TextStyle(fontSize: 14.5),
+                        validator: (value) {
+                          if (value == null || value.trim().isEmpty) {
+                            return 'Phone number is required.';
+                          }
+                          return null;
+                        },
+                        decoration: InputDecoration(
+                          hintText: 'e.g., 0123456789',
+                          hintStyle: TextStyle(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurfaceVariant,
+                            fontSize: 14,
+                          ),
+                          border: InputBorder.none,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 14,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    _FieldLabel(isStaff ? 'Staff Email' : 'Student Email'),
+                    const SizedBox(height: 8),
+                    _FieldShell(
+                      child: TextFormField(
+                        controller: _emailController,
+                        keyboardType: TextInputType.emailAddress,
+                        autocorrect: false,
+                        style: const TextStyle(fontSize: 14.5),
+                        validator: _validateCampusEmail,
+                        decoration: InputDecoration(
+                          hintText: isStaff
+                              ? 'yourname@uitm.edu.my'
+                              : 'yourname@student.uitm.edu.my',
+                          hintStyle: TextStyle(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurfaceVariant,
+                            fontSize: 14,
+                          ),
+                          border: InputBorder.none,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 14,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    const _FieldLabel('Password'),
+                    const SizedBox(height: 8),
+                    _FieldShell(
+                      child: TextField(
+                        controller: _passwordController,
+                        obscureText: _obscurePassword,
+                        style: const TextStyle(fontSize: 14.5),
+                        decoration: InputDecoration(
+                          hintText: 'At least 8 characters',
+                          hintStyle: TextStyle(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurfaceVariant,
+                            fontSize: 14,
+                          ),
+                          border: InputBorder.none,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 14,
+                          ),
+                          suffixIcon: IconButton(
+                            onPressed: () => setState(
+                              () => _obscurePassword = !_obscurePassword,
+                            ),
+                            icon: Icon(
+                              _obscurePassword
+                                  ? Icons.visibility_off_rounded
+                                  : Icons.visibility_rounded,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
+                              size: 20,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 28),
+                    _GradientButton(
+                      label: 'Register',
+                      isLoading: _isLoading,
+                      onPressed: _isLoading ? null : _register,
+                    ),
+                    const SizedBox(height: 8),
+                    TextButton(
+                      onPressed: _isLoading
+                          ? null
+                          : () => Navigator.of(context).pop(),
+                      style: TextButton.styleFrom(
+                        foregroundColor: Theme.of(context)
+                            .colorScheme
+                            .onSurfaceVariant,
+                      ),
+                      child: const Text(
+                        'Already have an account? Sign In',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Gradient banner shared with the login screen, with a back button since
+/// this screen is always reached by pushing on top of the login screen.
+class _SignupHeader extends StatelessWidget {
+  const _SignupHeader({required this.title, required this.onBack});
+
+  final String title;
+  final VoidCallback onBack;
+
+  @override
+  Widget build(BuildContext context) {
+    final ink = headerForeground(context);
+    return Container(
+      width: double.infinity,
+      decoration: headerDecoration(context),
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Positioned(
+            top: -40,
+            right: -30,
+            child: Container(
+              width: 160,
+              height: 160,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: kTitanium.withValues(alpha: 0.12),
+              ),
+            ),
+          ),
+          SafeArea(
+            bottom: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 12, 20, 32),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  IconButton(
+                    onPressed: onBack,
+                    icon: Icon(Icons.arrow_back_rounded, color: ink),
+                  ),
+                  const SizedBox(height: 6),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Text(
+                      title,
+                      style: TextStyle(
+                        color: ink,
+                        fontSize: 24,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Text(
+                      'Join the campus safety network in a few steps.',
+                      style: TextStyle(
+                        color: ink.withValues(alpha: 0.75),
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shared form + button primitives (kept local to auth screens).
+// ---------------------------------------------------------------------------
+
+class _FieldLabel extends StatelessWidget {
+  const _FieldLabel(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      text,
+      style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700),
+    );
+  }
+}
+
+class _FieldShell extends StatelessWidget {
+  const _FieldShell({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surface,
+        borderRadius: BorderRadius.circular(AppRadii.card),
+        border: Border.all(color: Theme.of(context).dividerColor),
+      ),
+      child: child,
+    );
+  }
+}
+
+/// Full-width button filled with the brand gradient, with an inline loading
+/// spinner so the user knows the auth request is in flight.
+class _GradientButton extends StatelessWidget {
+  const _GradientButton({
+    required this.label,
+    required this.onPressed,
+    this.isLoading = false,
+  });
+
+  final String label;
+  final VoidCallback? onPressed;
+  final bool isLoading;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(AppRadii.card),
+        child: Container(
+          height: 54,
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          decoration: BoxDecoration(
+            color: kTitanium,
+            borderRadius: BorderRadius.circular(AppRadii.card),
+            border: Border.all(color: kTitanium, width: 1.5),
+            boxShadow: [
+              BoxShadow(
+                color: kTitanium.withValues(alpha: 0.35),
+                blurRadius: 16,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: isLoading
+              ? const SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2.4,
+                    valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                  ),
+                )
+              : Text(
+                  label,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+        ),
+      ),
+    );
+  }
+}
