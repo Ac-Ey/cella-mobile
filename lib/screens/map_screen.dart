@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui';
@@ -71,7 +72,14 @@ class _MapScreenState extends State<MapScreen> {
   bool _wellnessResolved = false;
 
   _CampusZone? _activeZone;
+
+  /// Null until a GPS fix falls inside a campus zone. The first fix counts
+  /// as a new detection, including when the app opens already inside.
+  String? _currentActiveZoneId;
   Position? _latestPosition;
+  DateTime? _lastProfileSyncAt;
+  Position? _lastProfileSyncPosition;
+  bool _profileSyncInFlight = false;
   bool _zoneLogicPaused = false;
   bool _awaitingWellness = false;
   BuildContext? _entryDialogContext;
@@ -83,6 +91,7 @@ class _MapScreenState extends State<MapScreen> {
     locationNotifier.addListener(_onLocationServicesChanged);
     _startLocationTracking();
     _listenToCampusZones();
+    _recheckGeofenceNow();
     _centerOnUser();
   }
 
@@ -151,10 +160,13 @@ class _MapScreenState extends State<MapScreen> {
 
   void _onLocationServicesChanged() {
     if (!locationNotifier.value) {
+      _positionSubscription?.cancel();
+      _positionSubscription = null;
       _enteredZoneIds.clear();
       _exitZone();
       return;
     }
+    _startLocationTracking();
     _recheckGeofenceNow();
   }
 
@@ -221,11 +233,58 @@ class _MapScreenState extends State<MapScreen> {
 
   Future<void> _onPosition(Position position) async {
     _latestPosition = position;
+    _evaluateZones(position);
+    try {
+      final user = Supabase.instance.client.auth.currentUser;
+      // The first successful write is immediate. The 20s / 15m throttle
+      // starts only after that write lands.
+      if (user != null &&
+          !_profileSyncInFlight &&
+          _shouldSyncProfile(position)) {
+        _profileSyncInFlight = true;
+        try {
+          await Supabase.instance.client
+              .from('profiles')
+              .update({
+                'last_lat': position.latitude,
+                'last_lng': position.longitude,
+                'last_location_at': DateTime.now().toUtc().toIso8601String(),
+              })
+              .eq('id', user.id);
+          _lastProfileSyncAt = DateTime.now();
+          _lastProfileSyncPosition = position;
+          debugPrint(
+            'Profile location updated: ${position.latitude}, ${position.longitude}',
+          );
+        } catch (e) {
+          debugPrint('Profile location error: $e');
+        } finally {
+          _profileSyncInFlight = false;
+        }
+      }
+    } catch (e) {
+      debugPrint('Profile location error: $e');
+    }
     if (!mounted) return;
     setState(() {
       _userLocation = LatLng(position.latitude, position.longitude);
     });
-    _evaluateZones(position);
+  }
+
+  /// Skips the profile write until 20 seconds have passed or the student
+  /// has moved at least 15 metres.
+  bool _shouldSyncProfile(Position position) {
+    final syncedAt = _lastProfileSyncAt;
+    final syncedPosition = _lastProfileSyncPosition;
+    if (syncedAt == null || syncedPosition == null) return true;
+    final moved = Geolocator.distanceBetween(
+      syncedPosition.latitude,
+      syncedPosition.longitude,
+      position.latitude,
+      position.longitude,
+    );
+    final elapsed = DateTime.now().difference(syncedAt);
+    return elapsed >= const Duration(seconds: 20) || moved >= 15;
   }
 
   /// Uses the last GPS fix so a new or edited zone is checked without waiting
@@ -259,42 +318,14 @@ class _MapScreenState extends State<MapScreen> {
     return _isInside(zone, position);
   }
 
-  void _evaluateZones(Position position) {
-    final listed = {for (final zone in _riskZones) zone.id};
-    if (_activeZone != null && !listed.contains(_activeZone!.id)) {
-      _exitZone();
-    }
-
-    if (_zoneLogicPaused || !locationNotifier.value) return;
-
-    if (_activeZone != null && !_isInside(_activeZone!, position)) {
-      _exitZone();
-    }
-
+  /// Nearest campus zone that contains [position], if any.
+  _CampusZone? _matchedZone(Position position) {
     final inside = <_CampusZone>[
       for (final zone in _riskZones)
         if (_isInside(zone, position)) zone,
     ];
-    final insideIds = {for (final zone in inside) zone.id};
-    final departed = _enteredZoneIds
-        .where((id) => !listed.contains(id) || !insideIds.contains(id))
-        .toList();
-    for (final id in departed) {
-      _enteredZoneIds.remove(id);
-      if (_activeZone?.id == id) _exitZone();
-    }
-
-    final fresh = inside
-        .where((zone) => !_enteredZoneIds.contains(zone.id))
-        .toList();
-    if (fresh.isEmpty) {
-      if (_activeZone != null && hasAcknowledgedZone && !_awaitingWellness) {
-        _checkStationary(position);
-      }
-      return;
-    }
-
-    fresh.sort((a, b) {
+    if (inside.isEmpty) return null;
+    inside.sort((a, b) {
       final aDistance = Geolocator.distanceBetween(
         position.latitude,
         position.longitude,
@@ -309,11 +340,91 @@ class _MapScreenState extends State<MapScreen> {
       );
       return aDistance.compareTo(bDistance);
     });
-    for (final zone in fresh) {
-      _enteredZoneIds.add(zone.id);
+    return inside.first;
+  }
+
+  /// Notifies when the active zone id changes, including the first fix.
+  void _syncZoneEntryNotification(Position position) {
+    final matchedZone = _matchedZone(position);
+    if (matchedZone != null && matchedZone.id != _currentActiveZoneId) {
+      final previous = _zoneById(_currentActiveZoneId);
+      if (previous != null) {
+        NotificationService.clearZoneEntry(previous.name);
+      }
+      _currentActiveZoneId = matchedZone.id;
+      NotificationService.showZoneEntryNotification(
+        matchedZone.name,
+        matchedZone.riskLevel,
+      );
+      return;
     }
-    _enterZone(fresh.first, position);
-    _startLoiteringTimer();
+    if (matchedZone == null && _currentActiveZoneId != null) {
+      final previous = _zoneById(_currentActiveZoneId);
+      if (previous != null) {
+        NotificationService.clearZoneEntry(previous.name);
+      }
+      _currentActiveZoneId = null;
+    }
+  }
+
+  void _evaluateZones(Position position) {
+    final listed = {for (final zone in _riskZones) zone.id};
+    if (_activeZone != null && !listed.contains(_activeZone!.id)) {
+      _exitZone();
+    }
+
+    if (!locationNotifier.value) return;
+
+    if (!_zoneLogicPaused) {
+      if (_activeZone != null && !_isInside(_activeZone!, position)) {
+        _exitZone();
+      }
+
+      final inside = <_CampusZone>[
+        for (final zone in _riskZones)
+          if (_isInside(zone, position)) zone,
+      ];
+      final insideIds = {for (final zone in inside) zone.id};
+      final departed = _enteredZoneIds
+          .where((id) => !listed.contains(id) || !insideIds.contains(id))
+          .toList();
+      for (final id in departed) {
+        _enteredZoneIds.remove(id);
+        if (_activeZone?.id == id) _exitZone();
+      }
+
+      final fresh = inside
+          .where((zone) => !_enteredZoneIds.contains(zone.id))
+          .toList();
+      if (fresh.isEmpty) {
+        if (_activeZone != null && hasAcknowledgedZone && !_awaitingWellness) {
+          _checkStationary(position);
+        }
+      } else {
+        fresh.sort((a, b) {
+          final aDistance = Geolocator.distanceBetween(
+            position.latitude,
+            position.longitude,
+            a.center.latitude,
+            a.center.longitude,
+          );
+          final bDistance = Geolocator.distanceBetween(
+            position.latitude,
+            position.longitude,
+            b.center.latitude,
+            b.center.longitude,
+          );
+          return aDistance.compareTo(bDistance);
+        });
+        for (final zone in fresh) {
+          _enteredZoneIds.add(zone.id);
+        }
+        _enterZone(fresh.first, position);
+        _startLoiteringTimer();
+      }
+    }
+
+    _syncZoneEntryNotification(position);
   }
 
   void _enterZone(_CampusZone zone, Position position) {
@@ -327,8 +438,16 @@ class _MapScreenState extends State<MapScreen> {
     hasAcknowledgedZone = false;
     lastPosition = position;
     _zoneLogicPaused = true;
-    _showGeofenceEntryNotification();
     _vibrateForZoneEntry();
+
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    final inForeground =
+        lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    if (!mounted || !inForeground) {
+      hasAcknowledgedZone = true;
+      _zoneLogicPaused = false;
+      return;
+    }
 
     BuildContext? shownDialog;
     showDialog<void>(
@@ -409,15 +528,6 @@ class _MapScreenState extends State<MapScreen> {
     });
   }
 
-  void _showGeofenceEntryNotification() {
-    flutterLocalNotificationsPlugin.show(
-      id: 1,
-      title: 'Active Geofence',
-      body: 'You have entered a monitored UiTM Perlis campus zone. Your location is secured.',
-      notificationDetails: _geofenceAlertDetails(icon: 'ic_stat_cella'),
-    );
-  }
-
   /// Two strong pulses. Falls back to haptics when the device has no vibrator.
   Future<void> _vibrateForZoneEntry() async {
     try {
@@ -441,9 +551,9 @@ class _MapScreenState extends State<MapScreen> {
   NotificationDetails _geofenceAlertDetails({String? icon}) {
     return NotificationDetails(
       android: AndroidNotificationDetails(
-        'cella_geofence_v2',
-        'Geofence Alerts',
-        channelDescription: 'Campus zone entry and safety checks',
+        kGeofenceAlertsChannelId,
+        kGeofenceAlertsChannelName,
+        channelDescription: 'Alerts when you enter a monitored campus zone',
         importance: Importance.max,
         priority: Priority.high,
         enableVibration: true,
@@ -454,7 +564,10 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
-  void _setLoiteringState(VoidCallback update) => setState(update);
+  void _setLoiteringState(VoidCallback update) {
+    if (!mounted) return;
+    setState(update);
+  }
 
   void _triggerEmergency() {
     if (!mounted) return;
@@ -471,8 +584,11 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   void _exitZone() {
+    final leavingName = currentZoneName;
     final leavingId = _activeZone?.id;
+    if (leavingName != null) NotificationService.clearZoneEntry(leavingName);
     if (leavingId != null) _enteredZoneIds.remove(leavingId);
+    _currentActiveZoneId = null;
     stationaryTimer?.cancel();
     stationaryTimer = null;
     loiteringTimer?.cancel();
@@ -513,16 +629,39 @@ class _MapScreenState extends State<MapScreen> {
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
       }
+      if (permission == LocationPermission.whileInUse) {
+        permission = await Geolocator.requestPermission();
+      }
       if (permission == LocationPermission.denied ||
           permission == LocationPermission.deniedForever) {
         return;
       }
 
+      await _positionSubscription?.cancel();
+      final LocationSettings locationSettings = Platform.isAndroid
+          ? AndroidSettings(
+              accuracy: LocationAccuracy.high,
+              distanceFilter: 0,
+              intervalDuration: const Duration(seconds: 4),
+              foregroundNotificationConfig: const ForegroundNotificationConfig(
+                notificationTitle: 'Cella Campus Safety Active',
+                notificationText:
+                    'Monitoring campus zones while you are on campus.',
+                notificationChannelName: 'Cella Campus Safety',
+                notificationIcon: AndroidResource(
+                  name: 'ic_stat_cella',
+                  defType: 'drawable',
+                ),
+                setOngoing: true,
+                enableWakeLock: true,
+              ),
+            )
+          : const LocationSettings(
+              accuracy: LocationAccuracy.high,
+              distanceFilter: 0,
+            );
       _positionSubscription = Geolocator.getPositionStream(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
-          distanceFilter: 0,
-        ),
+        locationSettings: locationSettings,
       ).listen(_onPosition);
     } catch (_) {}
   }

@@ -10,7 +10,6 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../main.dart';
 import '../theme.dart';
-import 'onboarding_welcome_screen.dart';
 import 'welcome_screen.dart';
 import 'privacy_screen.dart';
 import 'report_history_screen.dart';
@@ -344,8 +343,8 @@ class _SessionScreenState extends State<SessionScreen> {
                     const SizedBox(height: 14),
                     OutlinedButton.icon(
                       onPressed: widget.onReplayTour,
-                      icon: const Icon(Icons.radar),
-                      label: const Text('Initialize HUD Calibration'),
+                      icon: const Icon(Icons.explore_outlined),
+                      label: const Text('App Tour & Quick Guide'),
                       style: OutlinedButton.styleFrom(
                         foregroundColor: Theme.of(context)
                             .colorScheme
@@ -436,9 +435,6 @@ class _SessionScreenState extends State<SessionScreen> {
                       ],
                     ),
                     const SizedBox(height: 28),
-                    // TODO: Remove temporary demo button after FYP presentation
-                    const _PreviewWelcomeButton(),
-                    const SizedBox(height: 12),
                     const _SignOutButton(),
                     const SizedBox(height: 16),
                     Center(
@@ -1165,39 +1161,6 @@ Future<void> _confirmSignOut(BuildContext context) async {
     MaterialPageRoute<void>(builder: (_) => const WelcomeScreen()),
     (route) => false,
   );
-}
-
-// TODO: Remove temporary demo button after FYP presentation
-class _PreviewWelcomeButton extends StatelessWidget {
-  const _PreviewWelcomeButton();
-
-  @override
-  Widget build(BuildContext context) {
-    const slate = Color(0xFF64748B);
-    return OutlinedButton.icon(
-      onPressed: () {
-        Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => const OnboardingWelcomeScreen(isPreview: true),
-          ),
-        );
-      },
-      icon: const Icon(Icons.visibility_outlined, size: 18),
-      label: const Text('Preview Welcome Screen (Demo)'),
-      style: OutlinedButton.styleFrom(
-        foregroundColor: slate,
-        minimumSize: const Size.fromHeight(54),
-        side: const BorderSide(color: slate),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(AppRadii.card),
-        ),
-        textStyle: GoogleFonts.montserrat(
-          fontSize: 14,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
-    );
-  }
 }
 
 class _SignOutButton extends StatelessWidget {

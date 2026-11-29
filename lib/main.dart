@@ -38,7 +38,7 @@ Future<void> main() async {
     await Firebase.initializeApp(
       options: DefaultFirebaseOptions.currentPlatform,
     );
-    FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+    FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
   } catch (_) {}
   await Supabase.initialize(
     url: _kSupabaseUrl,
@@ -49,6 +49,7 @@ Future<void> main() async {
     ),
   );
   NotificationService.listenForAuthSession();
+  await NotificationService.prepareLocalNotifications();
   await AuthDeepLink.start(navigatorKey: globalNavigatorKey);
   final prefs = await SharedPreferences.getInstance();
   final isDark = prefs.getBool('dark_mode') ?? false;
@@ -59,9 +60,10 @@ Future<void> main() async {
 }
 
 /// Handles FCM payloads when the app is backgrounded or terminated.
-/// Must stay top-level so the Android engine can call it.
+/// Must stay top-level so the Android engine can call it after the
+/// process has been closed.
 @pragma('vm:entry-point')
-Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
+Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   if (message.notification != null) return;

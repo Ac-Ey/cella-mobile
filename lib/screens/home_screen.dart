@@ -441,27 +441,72 @@ class _StatusBadge extends StatelessWidget {
   }
 }
 
+const String _kDismissedAlertsKey = 'dismissed_recent_alert_ids';
+
+/// Alert ids this student has removed. Shared by the home list and See all
+/// so a dismissal survives reload without deleting the global row.
+class _DismissedAlerts {
+  _DismissedAlerts._();
+
+  static final ValueNotifier<Set<String>> ids = ValueNotifier(<String>{});
+  static Future<void>? _loading;
+
+  static Future<void> ensureLoaded() {
+    return _loading ??= _read();
+  }
+
+  static Future<void> _read() async {
+    final prefs = await SharedPreferences.getInstance();
+    ids.value = (prefs.getStringList(_kDismissedAlertsKey) ?? []).toSet();
+  }
+
+  static Future<void> _write(Set<String> next) async {
+    ids.value = next;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_kDismissedAlertsKey, next.toList());
+  }
+
+  static Future<void> dismiss(String id) {
+    return _write({...ids.value, id});
+  }
+
+  static Future<void> restore(String id) {
+    return _write({...ids.value}..remove(id));
+  }
+}
+
 /// List of the most recent campus-wide alerts and notices.
 class _RecentAlertsSection extends StatefulWidget {
-  const _RecentAlertsSection();
+  const _RecentAlertsSection({this.fullPage = false});
+
+  /// When true, the list fills a pushed screen instead of the home column.
+  final bool fullPage;
 
   @override
   State<_RecentAlertsSection> createState() => _RecentAlertsSectionState();
 }
 
 class _RecentAlertsSectionState extends State<_RecentAlertsSection> {
-  /// Alerts currently shown. Swipe-to-delete only changes this list.
   final List<Map<String, dynamic>> _alerts = [];
-  final Set<String> _dismissedAlertIds = {};
+  List<Map<String, dynamic>> _latestRows = [];
   StreamSubscription<List<Map<String, dynamic>>>? _alertsSubscription;
   bool _isLoading = true;
 
   @override
   void initState() {
     super.initState();
+    _DismissedAlerts.ids.addListener(_onDismissedChanged);
+    _start();
+  }
+
+  Future<void> _start() async {
+    try {
+      await _DismissedAlerts.ensureLoaded();
+    } catch (_) {}
+    if (!mounted) return;
     final stream = _recentAlertsStream();
     if (stream == null) {
-      _isLoading = false;
+      setState(() => _isLoading = false);
       return;
     }
     _alertsSubscription = stream.listen(
@@ -469,14 +514,8 @@ class _RecentAlertsSectionState extends State<_RecentAlertsSection> {
         if (!mounted) return;
         setState(() {
           _isLoading = false;
-          _alerts
-            ..clear()
-            ..addAll(
-              rows.where((row) {
-                final id = row['id']?.toString();
-                return id == null || !_dismissedAlertIds.contains(id);
-              }),
-            );
+          _latestRows = rows;
+          _applyFilter();
         });
       },
       onError: (_) {
@@ -486,10 +525,56 @@ class _RecentAlertsSectionState extends State<_RecentAlertsSection> {
     );
   }
 
+  void _onDismissedChanged() {
+    if (!mounted) return;
+    setState(_applyFilter);
+  }
+
+  void _applyFilter() {
+    final hidden = _DismissedAlerts.ids.value;
+    _alerts
+      ..clear()
+      ..addAll(
+        _latestRows.where((row) {
+          final id = row['id']?.toString();
+          return id == null || !hidden.contains(id);
+        }),
+      );
+  }
+
   @override
   void dispose() {
+    _DismissedAlerts.ids.removeListener(_onDismissedChanged);
     _alertsSubscription?.cancel();
     super.dispose();
+  }
+
+  Future<void> _removeAlert(Map<String, dynamic> alert) async {
+    final alertId = alert['id']?.toString();
+    if (alertId == null || alertId.isEmpty) return;
+    try {
+      await _DismissedAlerts.dismiss(alertId);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _DismissedAlerts.ids.value = {..._DismissedAlerts.ids.value, alertId};
+        _applyFilter();
+      });
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          content: const Text('Alert removed'),
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () {
+              _DismissedAlerts.restore(alertId);
+            },
+          ),
+        ),
+      );
   }
 
   /// The live `recent_alerts` stream (newest first), or `null` if Supabase
@@ -525,6 +610,10 @@ class _RecentAlertsSectionState extends State<_RecentAlertsSection> {
 
   @override
   Widget build(BuildContext context) {
+    final list = _alertsBody(context);
+    if (widget.fullPage) {
+      return SingleChildScrollView(child: list);
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -537,7 +626,13 @@ class _RecentAlertsSectionState extends State<_RecentAlertsSection> {
                   ?.copyWith(fontSize: 16, fontWeight: FontWeight.w700),
             ),
             TextButton(
-              onPressed: () {},
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (context) => const _AllAlertsScreen(),
+                  ),
+                );
+              },
               style: TextButton.styleFrom(
                 padding: EdgeInsets.zero,
                 minimumSize: Size.zero,
@@ -555,6 +650,15 @@ class _RecentAlertsSectionState extends State<_RecentAlertsSection> {
           ],
         ),
         const SizedBox(height: 12),
+        list,
+      ],
+    );
+  }
+
+  Widget _alertsBody(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
         if (_isLoading)
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 24),
@@ -594,19 +698,13 @@ class _RecentAlertsSectionState extends State<_RecentAlertsSection> {
                         ),
                         child: const Icon(Icons.delete, color: Colors.white),
                       ),
-                      onDismissed: (_) {
-                        setState(() {
-                          _dismissedAlertIds.add(alertId);
-                          _alerts.removeWhere(
-                            (row) => row['id'].toString() == alertId,
-                          );
-                        });
-                      },
+                      onDismissed: (_) => _removeAlert(alert),
                       child: _AlertTile(
                         icon: style.icon,
                         iconColor: style.iconColor,
                         title: (alert['title'] as String?) ?? '',
                         subtitle: (alert['subtitle'] as String?) ?? '',
+                        onDelete: () => _removeAlert(alert),
                       ),
                     );
                   },
@@ -619,18 +717,37 @@ class _RecentAlertsSectionState extends State<_RecentAlertsSection> {
   }
 }
 
+class _AllAlertsScreen extends StatelessWidget {
+  const _AllAlertsScreen();
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Recent Alerts')),
+      body: const SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(20, 8, 20, 24),
+          child: _RecentAlertsSection(fullPage: true),
+        ),
+      ),
+    );
+  }
+}
+
 class _AlertTile extends StatelessWidget {
   const _AlertTile({
     required this.icon,
     required this.iconColor,
     required this.title,
     required this.subtitle,
+    required this.onDelete,
   });
 
   final IconData icon;
   final Color iconColor;
   final String title;
   final String subtitle;
+  final VoidCallback onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -638,57 +755,59 @@ class _AlertTile extends StatelessWidget {
     return Material(
       color: colorScheme.surface,
       borderRadius: BorderRadius.circular(AppRadii.card),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(AppRadii.card),
-        onTap: () {},
-        child: Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(AppRadii.card),
-            border: Border.all(color: Theme.of(context).dividerColor),
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: iconColor.withValues(alpha: 0.16),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Icon(icon, color: iconColor, size: 20),
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(14, 10, 4, 10),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(AppRadii.card),
+          border: Border.all(color: Theme.of(context).dividerColor),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: iconColor.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(12),
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: colorScheme.onSurface,
-                      ),
+              child: Icon(icon, color: iconColor, size: 20),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: colorScheme.onSurface,
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                        color: colorScheme.onSurfaceVariant,
-                      ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: colorScheme.onSurfaceVariant,
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-              Icon(
-                Icons.chevron_right_rounded,
-                color: colorScheme.onSurfaceVariant,
+            ),
+            IconButton(
+              tooltip: 'Remove alert',
+              visualDensity: VisualDensity.compact,
+              onPressed: onDelete,
+              style: IconButton.styleFrom(
+                foregroundColor: const Color(0xFF94A3B8),
+                highlightColor: Colors.redAccent.withValues(alpha: 0.16),
               ),
-            ],
-          ),
+              icon: const Icon(Icons.delete_outline_rounded, size: 22),
+            ),
+          ],
         ),
       ),
     );

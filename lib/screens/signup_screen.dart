@@ -31,14 +31,43 @@ class _SignupScreenState extends State<SignupScreen> {
   bool _obscurePassword = true;
   bool _isLoading = false;
 
+  static final RegExp _passwordLetter = RegExp(r'[A-Za-z]');
+  static final RegExp _passwordNumber = RegExp(r'[0-9]');
+  static final RegExp _passwordSpecial = RegExp(r'[!@#$%^&*(),.?":{}|<>_\-+=]');
+
+  @override
+  void initState() {
+    super.initState();
+    _passwordController.addListener(_onPasswordChanged);
+  }
+
+  void _onPasswordChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    _passwordController.removeListener(_onPasswordChanged);
     _fullNameController.dispose();
     _studentIdController.dispose();
     _phoneController.dispose();
     _emailController.dispose();
     _passwordController.dispose();
     super.dispose();
+  }
+
+  String? _passwordRequirementMessage(String password) {
+    if (password.length < 8) return 'Use at least 8 characters.';
+    if (!_passwordLetter.hasMatch(password)) {
+      return 'Include at least one letter.';
+    }
+    if (!_passwordNumber.hasMatch(password)) {
+      return 'Include at least one number.';
+    }
+    if (!_passwordSpecial.hasMatch(password)) {
+      return 'Include at least one special character.';
+    }
+    return null;
   }
 
   Future<void> _register() async {
@@ -51,6 +80,9 @@ class _SignupScreenState extends State<SignupScreen> {
     final password = _passwordController.text;
 
     if (!_formKey.currentState!.validate()) return;
+
+    final passwordError = _passwordRequirementMessage(password);
+    if (passwordError != null) return;
 
     if (fullName.isEmpty ||
         studentId.isEmpty ||
@@ -337,9 +369,11 @@ class _SignupScreenState extends State<SignupScreen> {
                       child: TextField(
                         controller: _passwordController,
                         obscureText: _obscurePassword,
+                        autocorrect: false,
+                        enableSuggestions: false,
                         style: const TextStyle(fontSize: 14.5),
                         decoration: InputDecoration(
-                          hintText: 'At least 8 characters',
+                          hintText: 'Letters, numbers, and a symbol',
                           hintStyle: TextStyle(
                             color: Theme.of(context)
                                 .colorScheme
@@ -368,11 +402,34 @@ class _SignupScreenState extends State<SignupScreen> {
                         ),
                       ),
                     ),
+                    const SizedBox(height: 12),
+                    _PasswordStrength(
+                      password: _passwordController.text,
+                      hasLetter: _passwordLetter.hasMatch(
+                        _passwordController.text,
+                      ),
+                      hasNumber: _passwordNumber.hasMatch(
+                        _passwordController.text,
+                      ),
+                      hasSpecial: _passwordSpecial.hasMatch(
+                        _passwordController.text,
+                      ),
+                      message: _passwordRequirementMessage(
+                        _passwordController.text,
+                      ),
+                    ),
                     const SizedBox(height: 28),
                     _GradientButton(
                       label: 'Register',
                       isLoading: _isLoading,
-                      onPressed: _isLoading ? null : _register,
+                      onPressed:
+                          _isLoading ||
+                              _passwordRequirementMessage(
+                                    _passwordController.text,
+                                  ) !=
+                                  null
+                          ? null
+                          : _register,
                     ),
                     const SizedBox(height: 8),
                     TextButton(
@@ -481,6 +538,159 @@ class _SignupHeader extends StatelessWidget {
 // Shared form + button primitives (kept local to auth screens).
 // ---------------------------------------------------------------------------
 
+class _PasswordStrength extends StatelessWidget {
+  const _PasswordStrength({
+    required this.password,
+    required this.hasLetter,
+    required this.hasNumber,
+    required this.hasSpecial,
+    required this.message,
+  });
+
+  final String password;
+  final bool hasLetter;
+  final bool hasNumber;
+  final bool hasSpecial;
+  final String? message;
+
+  @override
+  Widget build(BuildContext context) {
+    final longEnough = password.length >= 8;
+    final score = [
+      longEnough,
+      hasLetter,
+      hasNumber,
+      hasSpecial,
+    ].where((met) => met).length;
+    final color = switch (score) {
+      1 => const Color(0xFFEF4444),
+      2 => const Color(0xFFF59E0B),
+      3 => const Color(0xFF14B8A6),
+      4 => const Color(0xFF10B981),
+      _ => Theme.of(context).colorScheme.outlineVariant,
+    };
+    final label = switch (score) {
+      1 => 'Weak',
+      2 => 'Fair',
+      3 => 'Good',
+      4 => 'Strong',
+      _ => 'Weak',
+    };
+    final track = Theme.of(context).dividerColor;
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Row(
+                children: [
+                  for (var segment = 0; segment < 4; segment++) ...[
+                    if (segment > 0) const SizedBox(width: 6),
+                    Expanded(
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 280),
+                        curve: Curves.easeOut,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          color: segment < score ? color : track,
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            AnimatedDefaultTextStyle(
+              duration: const Duration(milliseconds: 280),
+              style: TextStyle(
+                color: score == 0 ? muted : color,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+              ),
+              child: Text(label),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            _RequirementChip(label: '8+ chars', met: longEnough),
+            _RequirementChip(label: 'Letters', met: hasLetter),
+            _RequirementChip(label: 'Numbers', met: hasNumber),
+            _RequirementChip(label: 'Special char', met: hasSpecial),
+          ],
+        ),
+        if (message != null && password.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            message!,
+            style: const TextStyle(
+              color: Color(0xFFEF4444),
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _RequirementChip extends StatelessWidget {
+  const _RequirementChip({required this.label, required this.met});
+
+  final String label;
+  final bool met;
+
+  @override
+  Widget build(BuildContext context) {
+    const emerald = Color(0xFF10B981);
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOut,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: met ? emerald.withValues(alpha: 0.12) : Colors.transparent,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: met ? emerald : Theme.of(context).dividerColor,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 200),
+            child: Icon(
+              met ? Icons.check_rounded : Icons.circle_outlined,
+              key: ValueKey(met),
+              size: 14,
+              color: met ? emerald : muted,
+            ),
+          ),
+          const SizedBox(width: 4),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: met ? const Color(0xFF059669) : muted,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _FieldLabel extends StatelessWidget {
   const _FieldLabel(this.text);
 
@@ -528,45 +738,49 @@ class _GradientButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onPressed,
-        borderRadius: BorderRadius.circular(AppRadii.card),
-        child: Container(
-          height: 54,
-          alignment: Alignment.center,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          decoration: BoxDecoration(
-            color: kTitanium,
-            borderRadius: BorderRadius.circular(AppRadii.card),
-            border: Border.all(color: kTitanium, width: 1.5),
-            boxShadow: [
-              BoxShadow(
-                color: kTitanium.withValues(alpha: 0.35),
-                blurRadius: 16,
-                offset: const Offset(0, 6),
-              ),
-            ],
-          ),
-          child: isLoading
-              ? const SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2.4,
-                    valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
-                  ),
-                )
-              : Text(
-                  label,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 15.5,
-                    fontWeight: FontWeight.w700,
-                  ),
+    final disabled = onPressed == null && !isLoading;
+    return Opacity(
+      opacity: disabled ? 0.45 : 1,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onPressed,
+          borderRadius: BorderRadius.circular(AppRadii.card),
+          child: Container(
+            height: 54,
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            decoration: BoxDecoration(
+              color: kTitanium,
+              borderRadius: BorderRadius.circular(AppRadii.card),
+              border: Border.all(color: kTitanium, width: 1.5),
+              boxShadow: [
+                BoxShadow(
+                  color: kTitanium.withValues(alpha: 0.35),
+                  blurRadius: 16,
+                  offset: const Offset(0, 6),
                 ),
+              ],
+            ),
+            child: isLoading
+                ? const SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.4,
+                      valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                    ),
+                  )
+                : Text(
+                    label,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+          ),
         ),
       ),
     );
