@@ -1,12 +1,74 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../models/incident_report.dart';
 import 'report_screen.dart';
 
 enum _HistoryFilter { all, active, resolved }
 
-enum _ReportStage { reviewing, dispatched, resolved }
+/// Submitted, then dispatched, then resolved. The index is the active step.
+enum IncidentLifecycle { received, dispatched, resolved }
+
+/// Shared reading of an `incidents` row for the history stepper and the
+/// home report tile. `assigned_unit` moves a report to Dispatched even
+/// when the status text has not changed yet.
+class IncidentProgress {
+  const IncidentProgress({
+    required this.stage,
+    required this.pill,
+    required this.color,
+    required this.pulse,
+  });
+
+  final IncidentLifecycle stage;
+  final String pill;
+  final Color color;
+  final bool pulse;
+
+  int get index => stage.index;
+
+  bool get isResolved => stage == IncidentLifecycle.resolved;
+
+  /// Stage 3, then stage 2, otherwise stage 1.
+  static IncidentProgress fromReport(Map<String, dynamic> report) {
+    final incident = IncidentReport.fromMap(report);
+    final rawStatus = (incident.status ?? '').trim().toLowerCase();
+    final hasUnit = (incident.assignedUnit ?? '').trim().isNotEmpty;
+    final hasDispatchedAt = incident.dispatchedAt != null;
+    if (rawStatus == 'resolved' || rawStatus == 'closed') {
+      return const IncidentProgress(
+        stage: IncidentLifecycle.resolved,
+        pill: 'RESOLVED',
+        color: Color(0xFF10B981),
+        pulse: false,
+      );
+    }
+    if (rawStatus == 'dispatched' ||
+        rawStatus == 'assigned' ||
+        rawStatus == 'en_route' ||
+        rawStatus == 'in_progress' ||
+        hasUnit ||
+        hasDispatchedAt) {
+      return const IncidentProgress(
+        stage: IncidentLifecycle.dispatched,
+        pill: 'UNIT DISPATCHED',
+        color: Color(0xFF2563EB),
+        pulse: true,
+      );
+    }
+    return const IncidentProgress(
+      stage: IncidentLifecycle.received,
+      pill: 'RECEIVED',
+      color: Color(0xFFD97706),
+      pulse: true,
+    );
+  }
+}
+
+enum _ReportStage { received, dispatched, resolved }
 
 class _ReportStageView {
   const _ReportStageView({
@@ -14,51 +76,35 @@ class _ReportStageView {
     required this.pill,
     required this.color,
     required this.label,
+    required this.pulse,
   });
 
   final _ReportStage stage;
   final String pill;
   final Color color;
   final String label;
+  final bool pulse;
 
   int get index => stage.index;
 
   bool get isResolved => stage == _ReportStage.resolved;
 
-  static _ReportStageView fromStatus(String? status) {
-    final value = (status ?? '')
-        .trim()
-        .toLowerCase()
-        .replaceAll('_', ' ')
-        .replaceAll('-', ' ');
-    if (value.contains('resolv') ||
-        value.contains('clos') ||
-        value == 'completed' ||
-        value == 'done') {
-      return const _ReportStageView(
-        stage: _ReportStage.resolved,
-        pill: 'CLOSED',
-        color: Color(0xFF059669),
-        label: 'Resolved',
-      );
-    }
-    if (value.contains('dispatch') ||
-        value.contains('en route') ||
-        value.contains('in progress') ||
-        value.contains('assigned') ||
-        value.contains('respond')) {
-      return const _ReportStageView(
-        stage: _ReportStage.dispatched,
-        pill: 'EN ROUTE',
-        color: Color(0xFF2563EB),
-        label: 'Dispatched',
-      );
-    }
-    return const _ReportStageView(
-      stage: _ReportStage.reviewing,
-      pill: 'REVIEWING',
-      color: Color(0xFFD97706),
-      label: 'Pending',
+  static _ReportStageView fromReport(Map<String, dynamic> report) {
+    final progress = IncidentProgress.fromReport(report);
+    return _ReportStageView(
+      stage: switch (progress.stage) {
+        IncidentLifecycle.received => _ReportStage.received,
+        IncidentLifecycle.dispatched => _ReportStage.dispatched,
+        IncidentLifecycle.resolved => _ReportStage.resolved,
+      },
+      pill: progress.pill,
+      color: progress.color,
+      label: switch (progress.stage) {
+        IncidentLifecycle.received => 'Submitted',
+        IncidentLifecycle.dispatched => 'Dispatched',
+        IncidentLifecycle.resolved => 'Resolved',
+      },
+      pulse: progress.pulse,
     );
   }
 }
@@ -66,8 +112,9 @@ class _ReportStageView {
 /// History of the signed-in user's reports.
 ///
 /// Streams `incidents` where `user_id` = `auth.uid()`, newest first.
-/// A `dispatched` update from cellasafe.dev shows the assigned patrol
-/// and `dispatched_at`. `resolved` closes the stepper.
+/// An update from cellasafe.dev, including Dispatch, moves the stepper
+/// from Submitted to Dispatched without a reload. `resolved` fills all
+/// three steps.
 class ReportHistoryScreen extends StatefulWidget {
   const ReportHistoryScreen({super.key, this.onSubmitReport});
 
@@ -80,14 +127,47 @@ class ReportHistoryScreen extends StatefulWidget {
 
 class _ReportHistoryScreenState extends State<ReportHistoryScreen> {
   _HistoryFilter _filter = _HistoryFilter.all;
-  Stream<List<Map<String, dynamic>>>? _reports;
+  final ValueNotifier<List<Map<String, dynamic>>> _liveRows = ValueNotifier(
+    const [],
+  );
+  StreamSubscription<List<Map<String, dynamic>>>? _reportsSubscription;
+  Timer? _pollTimer;
+  bool _loading = true;
+  bool _hasError = false;
 
   @override
   void initState() {
     super.initState();
-    _reports = _reportStream();
+    final stream = _reportStream();
+    if (stream == null) {
+      _loading = false;
+    } else {
+      _reportsSubscription = stream.listen(
+        (rows) => _applyRows(rows, fromPoll: false),
+        onError: (_) {
+          if (!mounted) return;
+          setState(() {
+            _loading = false;
+            _hasError = _liveRows.value.isEmpty;
+          });
+        },
+      );
+    }
+    _pollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      _refreshFromDatabase();
+    });
+    _refreshFromDatabase();
   }
 
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    _reportsSubscription?.cancel();
+    _liveRows.dispose();
+    super.dispose();
+  }
+
+  /// Live `incidents` rows for this student, newest first.
   Stream<List<Map<String, dynamic>>>? _reportStream() {
     try {
       final userId = Supabase.instance.client.auth.currentUser?.id;
@@ -102,6 +182,60 @@ class _ReportHistoryScreenState extends State<ReportHistoryScreen> {
     }
   }
 
+  /// Reads the same rows directly so a dropped Realtime socket still
+  /// refreshes the cards within 3 seconds.
+  Future<void> _refreshFromDatabase() async {
+    try {
+      final userId = Supabase.instance.client.auth.currentUser?.id;
+      if (userId == null) return;
+      final data = await Supabase.instance.client
+          .from('incidents')
+          .select()
+          .eq('user_id', userId)
+          .order('created_at', ascending: false);
+      final rows = (data as List)
+          .map((row) => Map<String, dynamic>.from(row as Map))
+          .toList();
+      _applyRows(rows, fromPoll: true);
+    } catch (_) {}
+  }
+
+  void _applyRows(List<Map<String, dynamic>> rows, {required bool fromPoll}) {
+    if (!mounted) return;
+    final next = fromPoll ? rows : _mergeStreamRows(rows);
+    for (final row in next) {
+      final status = (row['status'] ?? '').toString().trim().toLowerCase();
+      final unit = (row['assigned_unit'] ?? '').toString().trim();
+      debugPrint('Incident status=$status assigned_unit=$unit');
+    }
+    _liveRows.value = next;
+    setState(() {
+      _loading = false;
+      _hasError = false;
+    });
+  }
+
+  /// A stale Realtime snapshot must not move a dispatched row back to
+  /// Received. A database poll replaces the list outright.
+  List<Map<String, dynamic>> _mergeStreamRows(
+    List<Map<String, dynamic>> incoming,
+  ) {
+    final current = {for (final row in _liveRows.value) '${row['id']}': row};
+    return [
+      for (final row in incoming) _keepAdvanced(current['${row['id']}'], row),
+    ];
+  }
+
+  Map<String, dynamic> _keepAdvanced(
+    Map<String, dynamic>? previous,
+    Map<String, dynamic> incoming,
+  ) {
+    if (previous == null) return incoming;
+    final previousStage = IncidentProgress.fromReport(previous).index;
+    final incomingStage = IncidentProgress.fromReport(incoming).index;
+    return incomingStage >= previousStage ? incoming : previous;
+  }
+
   List<Map<String, dynamic>> _sorted(List<Map<String, dynamic>> rows) {
     final sorted = [...rows]
       ..sort((a, b) {
@@ -110,7 +244,7 @@ class _ReportHistoryScreenState extends State<ReportHistoryScreen> {
         return bTime.compareTo(aTime);
       });
     return sorted.where((row) {
-      final stage = _ReportStageView.fromStatus(row['status']?.toString());
+      final stage = _ReportStageView.fromReport(row);
       return switch (_filter) {
         _HistoryFilter.all => true,
         _HistoryFilter.active => !stage.isResolved,
@@ -135,7 +269,7 @@ class _ReportHistoryScreenState extends State<ReportHistoryScreen> {
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
-      builder: (_) => _ReportDetailSheet(report: report, reports: _reports),
+      builder: (_) => _ReportDetailSheet(report: report, liveRows: _liveRows),
     );
   }
 
@@ -160,63 +294,51 @@ class _ReportHistoryScreenState extends State<ReportHistoryScreen> {
   }
 
   Widget _buildBody(ColorScheme colorScheme) {
-    final stream = _reports;
-    if (stream == null) {
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_hasError && _liveRows.value.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 32),
+          child: Text(
+            'Campus reports could not be loaded. Pull back and try again.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: colorScheme.onSurfaceVariant,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      );
+    }
+    final all = _liveRows.value;
+    if (all.isEmpty) {
       return _HistoryEmptyState(onSubmitReport: _submitReport);
     }
-    return StreamBuilder<List<Map<String, dynamic>>>(
-      stream: stream,
-      builder: (context, snapshot) {
-        if (snapshot.hasError) {
-          return Center(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 32),
-              child: Text(
-                'Campus reports could not be loaded. Pull back and try again.',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: colorScheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          );
-        }
-        final waiting =
-            snapshot.connectionState == ConnectionState.waiting &&
-            !snapshot.hasData;
-        if (waiting) {
-          return const Center(child: CircularProgressIndicator());
-        }
-        final all = snapshot.data ?? const <Map<String, dynamic>>[];
-        if (all.isEmpty) {
-          return _HistoryEmptyState(onSubmitReport: _submitReport);
-        }
-        final reports = _sorted(all);
-        if (reports.isEmpty) {
-          return Center(
-            child: Text(
-              _filter == _HistoryFilter.resolved
-                  ? 'No resolved reports yet.'
-                  : 'No active reports right now.',
-              style: TextStyle(
-                color: colorScheme.onSurfaceVariant,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          );
-        }
-        return ListView.separated(
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
-          itemCount: reports.length,
-          separatorBuilder: (_, _) => const SizedBox(height: 12),
-          itemBuilder: (context, index) {
-            final report = reports[index];
-            return _ReportHistoryCard(
-              report: report,
-              onTap: () => _openDetail(report),
-            );
-          },
+    final reports = _sorted(all);
+    if (reports.isEmpty) {
+      return Center(
+        child: Text(
+          _filter == _HistoryFilter.resolved
+              ? 'No resolved reports yet.'
+              : 'No active reports right now.',
+          style: TextStyle(
+            color: colorScheme.onSurfaceVariant,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
+      itemCount: reports.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 12),
+      itemBuilder: (context, index) {
+        final report = reports[index];
+        return _ReportHistoryCard(
+          report: report,
+          onTap: () => _openDetail(report),
         );
       },
     );
@@ -312,7 +434,7 @@ class _ReportHistoryCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final colorScheme = Theme.of(context).colorScheme;
-    final stage = _ReportStageView.fromStatus(report['status']?.toString());
+    final stage = _ReportStageView.fromReport(report);
     final style = _categoryStyle(report['category']?.toString());
     final title = _categoryTitle(report['category']?.toString());
     final created = _createdAt(report);
@@ -423,7 +545,7 @@ class _ReportHistoryCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 16),
-                _ResponseStepper(view: stage, unitName: _assignedUnit(report)),
+                _ResponseStepper(view: stage),
                 if (_dispatchCaption(report) != null) ...[
                   const SizedBox(height: 10),
                   Text(
@@ -445,6 +567,156 @@ class _ReportHistoryCard extends StatelessWidget {
   }
 }
 
+class _LiveDot extends StatefulWidget {
+  const _LiveDot({required this.color, required this.pulse});
+
+  final Color color;
+  final bool pulse;
+
+  @override
+  State<_LiveDot> createState() => _LiveDotState();
+}
+
+class _LiveDotState extends State<_LiveDot>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 900),
+    );
+    if (widget.pulse) _controller.repeat(reverse: true);
+  }
+
+  @override
+  void didUpdateWidget(_LiveDot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.pulse && !_controller.isAnimating) {
+      _controller.repeat(reverse: true);
+    } else if (!widget.pulse) {
+      _controller.stop();
+      _controller.value = 1;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dot = Container(
+      width: 6,
+      height: 6,
+      decoration: BoxDecoration(color: widget.color, shape: BoxShape.circle),
+    );
+    if (!widget.pulse) return dot;
+    return FadeTransition(
+      opacity: Tween<double>(begin: 0.35, end: 1).animate(_controller),
+      child: dot,
+    );
+  }
+}
+
+class _LiveStepDot extends StatefulWidget {
+  const _LiveStepDot({
+    required this.filled,
+    required this.current,
+    required this.pulse,
+    required this.color,
+    required this.idle,
+  });
+
+  final bool filled;
+  final bool current;
+  final bool pulse;
+  final Color color;
+  final Color idle;
+
+  @override
+  State<_LiveStepDot> createState() => _LiveStepDotState();
+}
+
+class _LiveStepDotState extends State<_LiveStepDot>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1100),
+    );
+    if (widget.pulse) _controller.repeat();
+  }
+
+  @override
+  void didUpdateWidget(_LiveStepDot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.pulse && !_controller.isAnimating) {
+      _controller.repeat();
+    } else if (!widget.pulse) {
+      _controller.stop();
+      _controller.value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final size = widget.current ? 14.0 : 10.0;
+    final dot = AnimatedContainer(
+      duration: const Duration(milliseconds: 420),
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: widget.filled ? widget.color : Colors.transparent,
+        border: Border.all(
+          color: widget.filled ? widget.color : widget.idle,
+          width: 2,
+        ),
+      ),
+    );
+    if (!widget.pulse) return dot;
+    return SizedBox(
+      width: 20,
+      height: 20,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          FadeTransition(
+            opacity: Tween<double>(begin: 0.55, end: 0).animate(_controller),
+            child: ScaleTransition(
+              scale: Tween<double>(begin: 0.7, end: 1.35).animate(_controller),
+              child: Container(
+                width: 14,
+                height: 14,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(color: widget.color, width: 2),
+                ),
+              ),
+            ),
+          ),
+          dot,
+        ],
+      ),
+    );
+  }
+}
+
 class _StatusPill extends StatelessWidget {
   const _StatusPill({required this.view});
 
@@ -459,80 +731,94 @@ class _StatusPill extends StatelessWidget {
         color: view.color.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(999),
       ),
-      child: Text(
-        view.pill,
-        style: TextStyle(
-          fontSize: 10,
-          fontWeight: FontWeight.w700,
-          letterSpacing: 0.4,
-          color: view.color,
-        ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _LiveDot(color: view.color, pulse: view.pulse),
+          const SizedBox(width: 5),
+          Text(
+            view.pill,
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.4,
+              color: view.color,
+            ),
+          ),
+        ],
       ),
     );
   }
 }
 
 class _ResponseStepper extends StatelessWidget {
-  const _ResponseStepper({required this.view, this.unitName});
+  const _ResponseStepper({required this.view});
 
   final _ReportStageView view;
-  final String? unitName;
 
   static const _labels = ['Submitted', 'Dispatched', 'Resolved'];
 
   @override
   Widget build(BuildContext context) {
     final muted = Theme.of(context).colorScheme.onSurfaceVariant;
-    final fill = view.isResolved
-        ? const Color(0xFF059669)
-        : const Color(0xFF2563EB);
-    return Row(
+    final fill = view.color;
+    final idleLine = muted.withValues(alpha: 0.25);
+    return Column(
       children: [
-        for (var i = 0; i < _labels.length; i++) ...[
-          Expanded(
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Container(
-                        height: 2,
-                        color: i == 0
-                            ? Colors.transparent
-                            : (i <= view.index
-                                  ? fill
-                                  : muted.withValues(alpha: 0.25)),
-                      ),
-                    ),
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 280),
-                      width: i == view.index ? 14 : 10,
-                      height: i == view.index ? 14 : 10,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: i <= view.index ? fill : Colors.transparent,
-                        border: Border.all(
-                          color: i <= view.index
-                              ? fill
-                              : muted.withValues(alpha: 0.4),
-                          width: 2,
+        SizedBox(
+          height: 20,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              for (var i = 0; i < _labels.length; i++)
+                Expanded(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Expanded(
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 420),
+                          height: 2,
+                          color: i == 0
+                              ? Colors.transparent
+                              : (i <= view.index ? fill : idleLine),
                         ),
                       ),
-                    ),
-                    Expanded(
-                      child: Container(
-                        height: 2,
-                        color: i == _labels.length - 1
-                            ? Colors.transparent
-                            : (i < view.index
-                                  ? fill
-                                  : muted.withValues(alpha: 0.25)),
+                      SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: Center(
+                          child: _LiveStepDot(
+                            filled: i <= view.index,
+                            current: i == view.index,
+                            pulse: view.pulse && i == view.index,
+                            color: fill,
+                            idle: muted.withValues(alpha: 0.4),
+                          ),
+                        ),
                       ),
-                    ),
-                  ],
+                      Expanded(
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 420),
+                          height: 2,
+                          color: i == _labels.length - 1
+                              ? Colors.transparent
+                              : (i < view.index ? fill : idleLine),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(height: 6),
-                Text(
+            ],
+          ),
+        ),
+        const SizedBox(height: 6),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (var i = 0; i < _labels.length; i++)
+              Expanded(
+                child: Text(
                   _labels[i],
                   textAlign: TextAlign.center,
                   style: TextStyle(
@@ -543,44 +829,29 @@ class _ResponseStepper extends StatelessWidget {
                     color: i <= view.index ? fill : muted,
                   ),
                 ),
-                if (i == 1 && unitName != null && i <= view.index) ...[
-                  const SizedBox(height: 2),
-                  Text(
-                    unitName!,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                      color: fill,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ],
+              ),
+          ],
+        ),
       ],
     );
   }
 }
 
 class _ReportDetailSheet extends StatelessWidget {
-  const _ReportDetailSheet({required this.report, this.reports});
+  const _ReportDetailSheet({required this.report, this.liveRows});
 
   final Map<String, dynamic> report;
-  final Stream<List<Map<String, dynamic>>>? reports;
+  final ValueNotifier<List<Map<String, dynamic>>>? liveRows;
 
   @override
   Widget build(BuildContext context) {
-    final stream = reports;
-    if (stream == null) return _body(context, report);
-    return StreamBuilder<List<Map<String, dynamic>>>(
-      stream: stream,
-      builder: (context, snapshot) {
+    final live = liveRows;
+    if (live == null) return _body(context, report);
+    return ValueListenableBuilder<List<Map<String, dynamic>>>(
+      valueListenable: live,
+      builder: (context, rows, _) {
         var current = report;
-        for (final row in snapshot.data ?? const <Map<String, dynamic>>[]) {
+        for (final row in rows) {
           if ('${row['id']}' == '${report['id']}') {
             current = row;
             break;
@@ -595,7 +866,7 @@ class _ReportDetailSheet extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final bottom = MediaQuery.paddingOf(context).bottom;
-    final stage = _ReportStageView.fromStatus(report['status']?.toString());
+    final stage = _ReportStageView.fromReport(report);
     final created = _createdAt(report);
     final imageUrl = _imageUrl(report);
     final description = report['description']?.toString().trim();
@@ -657,16 +928,20 @@ class _ReportDetailSheet extends StatelessWidget {
             _DetailRow(label: 'Location', value: _locationLine(report)),
             _DetailRow(
               label: 'Patrol Unit',
-              value: _assignedUnit(report) ?? 'Awaiting dispatch',
+              value: stage.index >= _ReportStage.dispatched.index
+                  ? 'Dispatched'
+                  : 'Awaiting dispatch',
             ),
             _DetailRow(
               label: 'Dispatched',
-              value: _formatStamp(report['dispatched_at']) ?? 'Not yet',
+              value:
+                  _formatStamp(IncidentReport.fromMap(report).dispatchedAt) ??
+                  'Not yet',
             ),
             if (stage.isResolved)
               _DetailRow(
                 label: 'Resolved',
-                value: _formatStamp(report['resolved_at']) ?? 'Closed',
+                value: _formatStamp(report['resolved_at']) ?? 'Resolved',
               ),
             const SizedBox(height: 8),
             Text(
@@ -837,24 +1112,17 @@ class _HistoryEmptyState extends StatelessWidget {
   return (icon: Icons.shield_rounded, color: const Color(0xFF2563EB));
 }
 
-String? _assignedUnit(Map<String, dynamic> report) {
-  final unit = report['assigned_unit']?.toString().trim();
-  if (unit == null || unit.isEmpty || unit == 'null') return null;
-  return unit;
-}
-
 String? _formatStamp(Object? value) {
-  final parsed = DateTime.tryParse('$value');
+  if (value == null) return null;
+  final parsed = value is DateTime ? value : DateTime.tryParse('$value');
   if (parsed == null) return null;
   return DateFormat('d MMM yyyy, h:mm a').format(parsed.toLocal());
 }
 
 String? _dispatchCaption(Map<String, dynamic> report) {
-  final unit = _assignedUnit(report);
-  final when = _formatStamp(report['dispatched_at']);
-  if (unit == null && when == null) return null;
-  if (unit != null && when != null) return '$unit · $when';
-  return unit ?? when;
+  final when = _formatStamp(IncidentReport.fromMap(report).dispatchedAt);
+  if (when == null) return null;
+  return 'Dispatched · $when';
 }
 
 String _categoryTitle(String? category) {
@@ -937,10 +1205,7 @@ double? _asDouble(Object? value) {
 /// Count of this user's incidents that are still being handled.
 int activeReportCount(List<Map<String, dynamic>> rows) {
   return rows
-      .where(
-        (row) =>
-            !_ReportStageView.fromStatus(row['status']?.toString()).isResolved,
-      )
+      .where((row) => !_ReportStageView.fromReport(row).isResolved)
       .length;
 }
 

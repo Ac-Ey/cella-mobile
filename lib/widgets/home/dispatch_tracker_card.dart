@@ -28,55 +28,44 @@ class _UserReportView {
     pulse: false,
   );
 
-  static _UserReportView fromStatus(String? status) {
-    final value = (status ?? '')
-        .trim()
-        .toLowerCase()
-        .replaceAll('_', ' ')
-        .replaceAll('-', ' ');
-    if (value.contains('resolv') ||
-        value.contains('clos') ||
-        value == 'completed' ||
-        value == 'done') {
-      return const _UserReportView(
+  /// Same stage rules as [IncidentProgress.fromReport]: resolved or closed
+  /// is stage 3, a dispatch status, unit, or `dispatched_at` is stage 2.
+  static _UserReportView fromReport(Map<String, dynamic> report) {
+    final progress = IncidentProgress.fromReport(report);
+    return switch (progress.stage) {
+      IncidentLifecycle.resolved => _UserReportView(
         phase: _UserReportPhase.resolved,
         icon: Icons.check_circle_outline,
-        pill: 'CLOSED',
-        color: Color(0xFF059669),
+        pill: progress.pill,
+        color: progress.color,
         value: 'Resolved',
         pulse: false,
-      );
-    }
-    if (value.contains('dispatch') ||
-        value.contains('en route') ||
-        value.contains('in progress') ||
-        value.contains('assigned') ||
-        value.contains('respond')) {
-      return const _UserReportView(
+      ),
+      IncidentLifecycle.dispatched => _UserReportView(
         phase: _UserReportPhase.dispatched,
         icon: Icons.radar,
-        pill: 'EN ROUTE',
-        color: Color(0xFF2563EB),
+        pill: progress.pill,
+        color: progress.color,
         value: 'En Route',
-        pulse: false,
-      );
-    }
-    return const _UserReportView(
-      phase: _UserReportPhase.reviewing,
-      icon: Icons.schedule,
-      pill: 'REVIEWING',
-      color: Color(0xFFD97706),
-      value: 'Pending',
-      pulse: true,
-    );
+        pulse: true,
+      ),
+      IncidentLifecycle.received => _UserReportView(
+        phase: _UserReportPhase.reviewing,
+        icon: Icons.schedule,
+        pill: progress.pill,
+        color: progress.color,
+        value: 'Submitted',
+        pulse: true,
+      ),
+    };
   }
 }
 
 /// Live status of the signed-in user's incident.
 ///
-/// Streams `incidents` for `user_id` = `auth.uid()`. `dispatched` shows
-/// En Route and `assigned_unit`. `resolved` shows Closed. The Command
-/// Center writes those columns; this card only reads them.
+/// Streams `incidents` for `user_id` = `auth.uid()`. A Dispatch update
+/// from cellasafe.dev moves the card from Received to Patrol En Route,
+/// including `assigned_unit`, without a reload.
 class _ReportStatusCard extends StatefulWidget {
   const _ReportStatusCard({this.onSubmitReport});
 
@@ -95,8 +84,8 @@ class _ReportStatusCardState extends State<_ReportStatusCard> {
     _reports = _latestReportStream();
   }
 
-  /// The signed-in user's incidents. Realtime pushes status changes such as
-  /// `dispatched` and `resolved`, including `assigned_unit`.
+  /// The signed-in user's incidents. Realtime `UPDATE`s from Dispatch and
+  /// resolve, including `assigned_unit`, arrive on this stream.
   Stream<List<Map<String, dynamic>>>? _latestReportStream() {
     try {
       final userId = Supabase.instance.client.auth.currentUser?.id;
@@ -125,17 +114,10 @@ class _ReportStatusCardState extends State<_ReportStatusCard> {
         return bTime.compareTo(aTime);
       });
     for (final row in sorted) {
-      final phase = _UserReportView.fromStatus(row['status']?.toString()).phase;
+      final phase = _UserReportView.fromReport(row).phase;
       if (phase != _UserReportPhase.resolved) return row;
     }
     return sorted.first;
-  }
-
-  String _reportLabel(_UserReportView view, Map<String, dynamic>? report) {
-    if (view.phase != _UserReportPhase.dispatched) return 'Report Status';
-    final unit = report?['assigned_unit']?.toString().trim();
-    if (unit == null || unit.isEmpty) return 'En Route';
-    return unit;
   }
 
   void _openHistory() {
@@ -174,7 +156,7 @@ class _ReportStatusCardState extends State<_ReportStatusCard> {
             ? null
             : (latest == null
                   ? _UserReportView.clear
-                  : _UserReportView.fromStatus(latest['status']?.toString()));
+                  : _UserReportView.fromReport(latest));
         final shown = view ?? _UserReportView.clear;
         return _StatusTile(
           icon: view?.icon ?? Icons.shield_outlined,
@@ -184,7 +166,7 @@ class _ReportStatusCardState extends State<_ReportStatusCard> {
           value: shown.phase == _UserReportPhase.dispatched
               ? 'En Route'
               : (view?.value ?? '…'),
-          label: view == null ? 'Report Status' : _reportLabel(shown, latest),
+          label: 'Report Status',
           onTap: _openHistory,
         );
       },
