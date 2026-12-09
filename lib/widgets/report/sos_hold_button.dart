@@ -113,6 +113,7 @@ class _SosButtonState extends State<_SosButton>
       final userId = Supabase.instance.client.auth.currentUser?.id;
 
       await ensureCurrentUserProfile();
+      final reporter = await currentIncidentReporterFields();
       await Supabase.instance.client.from('incidents').insert({
         'user_id': userId,
         'reference_id': 'RPT-SOS-${DateTime.now().millisecondsSinceEpoch}',
@@ -123,6 +124,7 @@ class _SosButtonState extends State<_SosButton>
         'longitude': position.longitude,
         'status': 'Active',
         'is_anonymous': false,
+        ...reporter,
       });
       if (!mounted) return;
 

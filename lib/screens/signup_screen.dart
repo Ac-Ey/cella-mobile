@@ -3,14 +3,14 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../main_navigation_screen.dart';
 import '../services/auth_deep_link.dart';
+import '../services/campus_identity.dart';
 import '../services/profile_service.dart';
 import '../theme.dart';
 import 'login_screen.dart';
 import 'onboarding_welcome_screen.dart';
 
-/// Student registration screen. Creates a Supabase Auth user, then writes
-/// the student's profile row (full name, student ID, role) linked to that
-/// new user's id.
+/// Registration screen. Creates a Supabase Auth user, then writes the
+/// profile row (name, student or staff ID, and role) for that user.
 class SignupScreen extends StatefulWidget {
   const SignupScreen({super.key, this.role = 'student'});
 
@@ -23,13 +23,14 @@ class SignupScreen extends StatefulWidget {
 
 class _SignupScreenState extends State<SignupScreen> {
   final TextEditingController _fullNameController = TextEditingController();
-  final TextEditingController _studentIdController = TextEditingController();
+  final TextEditingController _campusIdController = TextEditingController();
   final TextEditingController _phoneController = TextEditingController();
   final TextEditingController _emailController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
   final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
   bool _obscurePassword = true;
   bool _isLoading = false;
+  late String _role;
 
   static final RegExp _passwordLetter = RegExp(r'[A-Za-z]');
   static final RegExp _passwordNumber = RegExp(r'[0-9]');
@@ -38,7 +39,22 @@ class _SignupScreenState extends State<SignupScreen> {
   @override
   void initState() {
     super.initState();
+    _role = widget.role == 'staff' ? 'staff' : 'student';
     _passwordController.addListener(_onPasswordChanged);
+    _emailController.addListener(_onEmailChanged);
+  }
+
+  bool get _isStaff => _role == 'staff';
+
+  void _onEmailChanged() {
+    final email = _emailController.text.trim();
+    final String? next = isStudentCampusEmail(email)
+        ? 'student'
+        : isStaffCampusEmail(email)
+        ? 'staff'
+        : null;
+    if (next == null || next == _role || !mounted) return;
+    setState(() => _role = next);
   }
 
   void _onPasswordChanged() {
@@ -48,8 +64,9 @@ class _SignupScreenState extends State<SignupScreen> {
   @override
   void dispose() {
     _passwordController.removeListener(_onPasswordChanged);
+    _emailController.removeListener(_onEmailChanged);
     _fullNameController.dispose();
-    _studentIdController.dispose();
+    _campusIdController.dispose();
     _phoneController.dispose();
     _emailController.dispose();
     _passwordController.dispose();
@@ -74,7 +91,8 @@ class _SignupScreenState extends State<SignupScreen> {
     if (_isLoading) return;
 
     final fullName = _fullNameController.text.trim();
-    final studentId = _studentIdController.text.trim();
+    final campusId = _campusIdController.text.trim();
+    final isStaff = _isStaff;
     final phone = _phoneController.text.trim();
     final email = _emailController.text.trim();
     final password = _passwordController.text;
@@ -85,7 +103,7 @@ class _SignupScreenState extends State<SignupScreen> {
     if (passwordError != null) return;
 
     if (fullName.isEmpty ||
-        studentId.isEmpty ||
+        campusId.isEmpty ||
         phone.isEmpty ||
         email.isEmpty ||
         password.isEmpty) {
@@ -106,35 +124,35 @@ class _SignupScreenState extends State<SignupScreen> {
         emailRedirectTo: kAuthRedirectUrl,
         data: {
           'full_name': fullName,
-          'student_id': studentId,
+          'student_id': isStaff ? '' : campusId,
+          'staff_id': isStaff ? campusId : '',
           'phone_number': phone,
-          'role': widget.role,
+          'role': _role,
         },
       );
 
       if (res.user != null) {
         try {
-          await Supabase.instance.client.from('profiles').insert({
-            'id': res.user!.id,
-            'full_name': fullName,
-            'student_id': studentId,
-            'phone_number': phone,
-            'role': widget.role,
-          });
+          await _saveProfile(
+            userId: res.user!.id,
+            fullName: fullName,
+            campusId: campusId,
+            phone: phone,
+          );
         } catch (e) {
           if (res.session != null) {
             if (!mounted) return;
             setState(() => _isLoading = false);
-            final isDuplicateStudentId =
-                e is PostgrestException && e.code == '23505';
+            final isDuplicateId = e is PostgrestException && e.code == '23505';
+            final idLabel = isStaff ? 'Staff ID' : 'Student ID';
             ScaffoldMessenger.of(context)
               ..clearSnackBars()
               ..showSnackBar(
                 SnackBar(
-                  backgroundColor: isDuplicateStudentId ? Colors.red : null,
+                  backgroundColor: isDuplicateId ? Colors.red : null,
                   content: Text(
-                    isDuplicateStudentId
-                        ? 'This Student ID is already registered to another account.'
+                    isDuplicateId
+                        ? 'This $idLabel is already registered to another account.'
                         : 'Failed to save profile.',
                   ),
                 ),
@@ -160,7 +178,7 @@ class _SignupScreenState extends State<SignupScreen> {
                 TextButton(
                   onPressed: () {
                     _fullNameController.clear();
-                    _studentIdController.clear();
+                    _campusIdController.clear();
                     _phoneController.clear();
                     _emailController.clear();
                     _passwordController.clear();
@@ -220,21 +238,48 @@ class _SignupScreenState extends State<SignupScreen> {
     }
   }
 
+  Future<void> _saveProfile({
+    required String userId,
+    required String fullName,
+    required String campusId,
+    required String phone,
+  }) async {
+    final isStaff = _isStaff;
+    final row = <String, dynamic>{
+      'id': userId,
+      'full_name': fullName,
+      'phone_number': phone,
+      'role': _role,
+      'student_id': isStaff ? null : campusId,
+      'staff_id': isStaff ? campusId : null,
+    };
+    try {
+      await Supabase.instance.client.from('profiles').upsert(row);
+    } on PostgrestException catch (error) {
+      if (!error.message.toLowerCase().contains('staff_id')) rethrow;
+      row.remove('staff_id');
+      if (isStaff) row['student_id'] = campusId;
+      await Supabase.instance.client.from('profiles').upsert(row);
+    }
+  }
+
   String? _validateCampusEmail(String? value) {
     final email = value?.trim().toLowerCase() ?? '';
-    final isStaff = widget.role == 'staff';
-    final domain = isStaff ? '@uitm.edu.my' : '@student.uitm.edu.my';
-    if (email.isEmpty || !email.endsWith(domain)) {
-      return isStaff
-          ? 'Enter a staff email ending with @uitm.edu.my.'
-          : 'Enter a student email ending with @student.uitm.edu.my.';
+    if (_isStaff) {
+      if (!isStaffCampusEmail(email)) {
+        return 'Enter a staff email ending with @uitm.edu.my.';
+      }
+      return null;
+    }
+    if (!isStudentCampusEmail(email)) {
+      return 'Enter a student email ending with @student.uitm.edu.my.';
     }
     return null;
   }
 
   @override
   Widget build(BuildContext context) {
-    final isStaff = widget.role == 'staff';
+    final isStaff = _isStaff;
     return Scaffold(
       body: SingleChildScrollView(
         child: Column(
@@ -253,6 +298,13 @@ class _SignupScreenState extends State<SignupScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
+                    const _FieldLabel('I am a'),
+                    const SizedBox(height: 8),
+                    _RoleToggle(
+                      role: _role,
+                      onChanged: (role) => setState(() => _role = role),
+                    ),
+                    const SizedBox(height: 20),
                     const _FieldLabel('Full Name'),
                     const SizedBox(height: 8),
                     _FieldShell(
@@ -277,11 +329,12 @@ class _SignupScreenState extends State<SignupScreen> {
                       ),
                     ),
                     const SizedBox(height: 20),
-                    _FieldLabel(isStaff ? 'UiTM Staff ID' : 'UiTM Student ID'),
+                    _FieldLabel(isStaff ? 'Staff ID' : 'Student ID'),
                     const SizedBox(height: 8),
                     _FieldShell(
                       child: TextField(
-                        controller: _studentIdController,
+                        key: ValueKey(_role),
+                        controller: _campusIdController,
                         keyboardType: isStaff
                             ? TextInputType.text
                             : TextInputType.number,
@@ -686,6 +739,64 @@ class _RequirementChip extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _RoleToggle extends StatelessWidget {
+  const _RoleToggle({required this.role, required this.onChanged});
+
+  final String role;
+  final ValueChanged<String> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: scheme.surface,
+        borderRadius: BorderRadius.circular(AppRadii.card),
+        border: Border.all(color: Theme.of(context).dividerColor),
+      ),
+      child: Row(
+        children: [
+          _segment(context, value: 'student', label: 'Student'),
+          const SizedBox(width: 4),
+          _segment(context, value: 'staff', label: 'Staff'),
+        ],
+      ),
+    );
+  }
+
+  Widget _segment(
+    BuildContext context, {
+    required String value,
+    required String label,
+  }) {
+    final selected = role == value;
+    final scheme = Theme.of(context).colorScheme;
+    return Expanded(
+      child: Material(
+        color: selected ? AppColors.primary : Colors.transparent,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          onTap: () => onChanged(value),
+          borderRadius: BorderRadius.circular(12),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Text(
+              label,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 14.5,
+                fontWeight: FontWeight.w700,
+                color: selected ? Colors.white : scheme.onSurface,
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

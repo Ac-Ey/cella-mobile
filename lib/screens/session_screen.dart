@@ -9,6 +9,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../main.dart';
+import '../services/campus_identity.dart';
 import '../theme.dart';
 import 'welcome_screen.dart';
 import 'privacy_screen.dart';
@@ -43,7 +44,7 @@ class _SessionScreenState extends State<SessionScreen> {
   bool _locationServices = true;
 
   String _name = 'Loading...';
-  String _studentId = '...';
+  String _identityLine = '...';
   String _email = '...';
   String? _avatarUrl;
 
@@ -145,7 +146,7 @@ class _SessionScreenState extends State<SessionScreen> {
         if (!mounted) return;
         setState(() {
           _name = 'Student';
-          _studentId = 'Not Set';
+          _identityLine = 'Student · Student ID #Not Set';
           _email = email;
         });
         return;
@@ -158,13 +159,19 @@ class _SessionScreenState extends State<SessionScreen> {
           .maybeSingle();
       if (!mounted) return;
       final name = data?['full_name']?.toString().trim();
-      final studentId = data?['student_id']?.toString().trim();
+      final role = data?['role']?.toString();
+      final staff = isStaffAccount(role: role, email: email);
       setState(() {
         _email = email;
-        _name = (name == null || name.isEmpty) ? 'Student' : name;
-        _studentId = (studentId == null || studentId.isEmpty)
-            ? 'Not Set'
-            : studentId;
+        _name = (name == null || name.isEmpty)
+            ? (staff ? 'Staff' : 'Student')
+            : name;
+        _identityLine = campusIdentityLine(
+          role: role,
+          email: email,
+          studentId: data?['student_id']?.toString(),
+          staffId: data?['staff_id']?.toString(),
+        );
         final avatar = data?['avatar_url'];
         _avatarUrl = avatar?.toString();
       });
@@ -172,7 +179,7 @@ class _SessionScreenState extends State<SessionScreen> {
       if (!mounted) return;
       setState(() {
         _name = 'Student';
-        _studentId = 'Not Set';
+        _identityLine = 'Student · Student ID #Not Set';
         _email = Supabase.instance.client.auth.currentUser?.email ?? 'No email';
       });
     }
@@ -264,7 +271,7 @@ class _SessionScreenState extends State<SessionScreen> {
                 children: [
                   _ProfileHeader(
                     name: _name,
-                    studentId: _studentId,
+                    identityLine: _identityLine,
                     email: _email,
                     avatarUrl: _avatarUrl,
                     onAvatarTap: _pickAvatar,
@@ -463,14 +470,14 @@ class _SessionScreenState extends State<SessionScreen> {
 class _ProfileHeader extends StatelessWidget {
   const _ProfileHeader({
     required this.name,
-    required this.studentId,
+    required this.identityLine,
     required this.email,
     required this.onAvatarTap,
     this.avatarUrl,
   });
 
   final String name;
-  final String studentId;
+  final String identityLine;
   final String email;
   final String? avatarUrl;
   final VoidCallback onAvatarTap;
@@ -578,7 +585,7 @@ class _ProfileHeader extends StatelessWidget {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      'Student · ID #$studentId',
+                      identityLine,
                       textAlign: TextAlign.center,
                       style: TextStyle(
                         color: ink.withValues(alpha: 0.75),

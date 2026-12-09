@@ -241,6 +241,9 @@ class _ReportScreenState extends State<ReportScreen> {
       setState(() => _loadingLabel = 'Submitting report...');
 
       await ensureCurrentUserProfile();
+      final reporter = _isAnonymous
+          ? const <String, dynamic>{}
+          : await currentIncidentReporterFields();
       await Supabase.instance.client
           .from('incidents')
           .insert({
@@ -255,6 +258,7 @@ class _ReportScreenState extends State<ReportScreen> {
             'status': 'pending',
             'latitude': _latitude,
             'longitude': _longitude,
+            ...reporter,
           })
           .timeout(const Duration(seconds: 5));
 

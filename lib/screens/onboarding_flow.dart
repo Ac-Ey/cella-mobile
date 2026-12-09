@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import '../main_navigation_screen.dart';
+import '../services/campus_identity.dart';
 import '../theme.dart';
 
 /// The 4 stages of the onboarding/sign-up flow.
@@ -634,7 +635,7 @@ class _CustomizationView extends StatelessWidget {
 // View 3 — Goal gradient sign-up: the bar is visibly close to full.
 // ---------------------------------------------------------------------------
 
-class _SignUpView extends StatelessWidget {
+class _SignUpView extends StatefulWidget {
   const _SignUpView({
     required this.emailController,
     required this.passwordController,
@@ -650,7 +651,42 @@ class _SignUpView extends StatelessWidget {
   final VoidCallback onNext;
 
   @override
+  State<_SignUpView> createState() => _SignUpViewState();
+}
+
+class _SignUpViewState extends State<_SignUpView> {
+  final TextEditingController _campusIdController = TextEditingController();
+  String _role = 'student';
+
+  bool get _isStaff => _role == 'staff';
+
+  @override
+  void initState() {
+    super.initState();
+    widget.emailController.addListener(_syncRoleFromEmail);
+  }
+
+  @override
+  void dispose() {
+    widget.emailController.removeListener(_syncRoleFromEmail);
+    _campusIdController.dispose();
+    super.dispose();
+  }
+
+  void _syncRoleFromEmail() {
+    final email = widget.emailController.text.trim();
+    final String? next = isStudentCampusEmail(email)
+        ? 'student'
+        : isStaffCampusEmail(email)
+        ? 'staff'
+        : null;
+    if (next == null || next == _role || !mounted) return;
+    setState(() => _role = next);
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final isStaff = _isStaff;
     return _OnboardingStepScaffold(
       progress: 0.7,
       title: 'Secure Your Account',
@@ -658,12 +694,19 @@ class _SignUpView extends StatelessWidget {
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          const _FieldLabel('I am a'),
+          const SizedBox(height: 8),
+          _OnboardingRoleToggle(
+            role: _role,
+            onChanged: (role) => setState(() => _role = role),
+          ),
+          const SizedBox(height: 22),
           Row(
             children: [
-              const _FieldLabel('Student Email'),
+              _FieldLabel(isStaff ? 'Staff Email' : 'Student Email'),
               const SizedBox(width: 6),
               Text(
-                '(@student.uitm.edu.my)',
+                isStaff ? '(@uitm.edu.my)' : '(@student.uitm.edu.my)',
                 style: TextStyle(
                   fontSize: 12.5,
                   fontWeight: FontWeight.w500,
@@ -675,11 +718,36 @@ class _SignUpView extends StatelessWidget {
           const SizedBox(height: 8),
           _FieldShell(
             child: TextField(
-              controller: emailController,
+              controller: widget.emailController,
               keyboardType: TextInputType.emailAddress,
               style: const TextStyle(fontSize: 14.5),
               decoration: InputDecoration(
-                hintText: 'yourname@student.uitm.edu.my',
+                hintText: isStaff
+                    ? 'yourname@uitm.edu.my'
+                    : 'yourname@student.uitm.edu.my',
+                hintStyle: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  fontSize: 14,
+                ),
+                border: InputBorder.none,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 14,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 22),
+          _FieldLabel(isStaff ? 'Staff ID' : 'Student ID'),
+          const SizedBox(height: 8),
+          _FieldShell(
+            child: TextField(
+              key: ValueKey(_role),
+              controller: _campusIdController,
+              keyboardType: isStaff ? TextInputType.text : TextInputType.number,
+              style: const TextStyle(fontSize: 14.5),
+              decoration: InputDecoration(
+                hintText: isStaff ? 'e.g., 123456' : 'e.g., 2026123456',
                 hintStyle: TextStyle(
                   color: Theme.of(context).colorScheme.onSurfaceVariant,
                   fontSize: 14,
@@ -697,8 +765,8 @@ class _SignUpView extends StatelessWidget {
           const SizedBox(height: 8),
           _FieldShell(
             child: TextField(
-              controller: passwordController,
-              obscureText: obscurePassword,
+              controller: widget.passwordController,
+              obscureText: widget.obscurePassword,
               style: const TextStyle(fontSize: 14.5),
               decoration: InputDecoration(
                 hintText: 'At least 8 characters',
@@ -712,9 +780,9 @@ class _SignUpView extends StatelessWidget {
                   vertical: 14,
                 ),
                 suffixIcon: IconButton(
-                  onPressed: onToggleObscure,
+                  onPressed: widget.onToggleObscure,
                   icon: Icon(
-                    obscurePassword
+                    widget.obscurePassword
                         ? Icons.visibility_off_rounded
                         : Icons.visibility_rounded,
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -726,7 +794,66 @@ class _SignUpView extends StatelessWidget {
           ),
         ],
       ),
-      footer: _GradientButton(label: 'Save My Safety Plan', onPressed: onNext),
+      footer: _GradientButton(
+        label: 'Save My Safety Plan',
+        onPressed: widget.onNext,
+      ),
+    );
+  }
+}
+
+class _OnboardingRoleToggle extends StatelessWidget {
+  const _OnboardingRoleToggle({required this.role, required this.onChanged});
+
+  final String role;
+  final ValueChanged<String> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: scheme.surface,
+        borderRadius: BorderRadius.circular(AppRadii.card),
+        border: Border.all(color: Theme.of(context).dividerColor),
+      ),
+      child: Row(
+        children: [
+          for (final entry in const {
+            'student': 'Student',
+            'staff': 'Staff',
+          }.entries) ...[
+            if (entry.key == 'staff') const SizedBox(width: 4),
+            Expanded(
+              child: Material(
+                color: role == entry.key
+                    ? AppColors.primary
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(12),
+                child: InkWell(
+                  onTap: () => onChanged(entry.key),
+                  borderRadius: BorderRadius.circular(12),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Text(
+                      entry.value,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: role == entry.key
+                            ? Colors.white
+                            : scheme.onSurface,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }
