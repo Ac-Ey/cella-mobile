@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../main.dart';
 import '../services/campus_identity.dart';
+import '../widgets/feedback_sheet.dart';
 import '../theme.dart';
 import 'welcome_screen.dart';
 import 'privacy_screen.dart';
@@ -441,6 +442,8 @@ class _SessionScreenState extends State<SessionScreen> {
                         ),
                       ],
                     ),
+                    const SizedBox(height: 14),
+                    const RateFeedbackCard(),
                     const SizedBox(height: 28),
                     const _SignOutButton(),
                     const SizedBox(height: 16),

@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/incident_report.dart';
+import '../widgets/feedback_sheet.dart';
 import 'report_screen.dart';
 
 enum _HistoryFilter { all, active, resolved }
@@ -943,6 +944,7 @@ class _ReportDetailSheet extends StatelessWidget {
                 label: 'Resolved',
                 value: _formatStamp(report['resolved_at']) ?? 'Resolved',
               ),
+            if (stage.isResolved) const RateExperienceBanner(),
             const SizedBox(height: 8),
             Text(
               'Description',

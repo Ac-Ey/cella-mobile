@@ -13,6 +13,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/app_update_service.dart';
+import '../widgets/feedback_sheet.dart';
 import '../services/profile_service.dart';
 import '../theme.dart';
 import 'report_history_screen.dart';
@@ -192,6 +193,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       activePatrols: _activePatrols,
                     ),
                   ),
+                  const CompletedJourneyPrompt(),
                   const SizedBox(height: 28),
                   KeyedSubtree(
                     key: widget.notificationsKey,
